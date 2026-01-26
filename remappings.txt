@@ -1,0 +1,5 @@
+openzeppelin-solidity/=lib/openzeppelin-contracts-v2/
+@gnosis.pm/conditional-tokens-contracts/=lib/conditional-tokens-contracts/
+@gnosis.pm/util-contracts/=lib/util-contracts/
+canonical-weth/=lib/canonical-weth/
+forge-std/=lib/forge-std/src/
