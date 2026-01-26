@@ -119,7 +119,7 @@ node_modules/
 */CACHE/*
 
 # pip
-src/
+# src/  # Removed - we need src/ for Solidity contracts
 
 # OS generated files #
 ######################

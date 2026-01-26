@@ -419,3 +419,314 @@ contract LMSRMarketMakerTest is BaseTest {
         }
     }
 }
+
+/// @title Tests for exact-in/out trading
+contract LMSRExactInOutTest is BaseTest {
+    uint256 public numOutcomes = 2;
+    bytes32 public questionId;
+    bytes32 public conditionId;
+    uint256 private nonce;
+
+    function setUp() public override {
+        super.setUp();
+    }
+
+    function _prepareCondition() internal {
+        nonce++;
+        questionId = keccak256(abi.encodePacked("exact-inout-test", block.timestamp, nonce));
+        conditionalTokens.prepareCondition(oracle, questionId, numOutcomes);
+        conditionId = getConditionId(oracle, questionId, numOutcomes);
+    }
+
+    function _createLMSR(uint256 funding, uint64 feeFactor) internal returns (ILMSRMarketMaker, bytes32) {
+        _prepareCondition();
+        depositWeth(investor1, funding);
+        approveWeth(investor1, address(lmsrFactory), funding);
+
+        bytes32[] memory conditionIds = new bytes32[](1);
+        conditionIds[0] = conditionId;
+
+        vm.prank(investor1);
+        address lmsrAddr = lmsrFactory.createLMSRMarketMaker(
+            address(conditionalTokens),
+            address(weth),
+            conditionIds,
+            feeFactor,
+            address(0),
+            funding
+        );
+
+        return (ILMSRMarketMaker(lmsrAddr), conditionId);
+    }
+
+    // ============ Buy Exact-In Tests ============
+
+    function test_buyExactIn_basic() public {
+        uint256 funding = 1e18;
+        (ILMSRMarketMaker lmsr,) = _createLMSR(funding, 0);
+
+        uint256 collateralToSpend = 1e17;
+        uint8 outcomeIndex = 0;
+
+        // Calculate expected tokens
+        uint256 expectedTokens = lmsr.calcBuyAmountExactIn(collateralToSpend, outcomeIndex);
+        assertGt(expectedTokens, 0, "should receive tokens");
+
+        // Deposit and approve
+        depositWeth(trader, collateralToSpend);
+        approveWeth(trader, address(lmsr), collateralToSpend);
+
+        uint256 wethBefore = weth.balanceOf(trader);
+
+        // Execute buy
+        vm.prank(trader);
+        uint256 tokensReceived = lmsr.buyExactIn(collateralToSpend, outcomeIndex, expectedTokens);
+
+        assertEq(tokensReceived, expectedTokens, "tokens mismatch");
+        assertLe(weth.balanceOf(trader), wethBefore, "spent weth");
+    }
+
+    function test_buyExactIn_equivalence() public {
+        uint256 funding = 1e18;
+        (ILMSRMarketMaker lmsr,) = _createLMSR(funding, 0);
+
+        uint256 collateralToSpend = 5e16;
+        uint8 outcomeIndex = 1;
+
+        // Calculate tokens via exactIn
+        uint256 tokensExactIn = lmsr.calcBuyAmountExactIn(collateralToSpend, outcomeIndex);
+
+        // Calculate cost via trade for same tokens
+        int256[] memory amounts = new int256[](numOutcomes);
+        amounts[outcomeIndex] = int256(tokensExactIn);
+        int256 tradeCost = lmsr.calcNetCost(amounts);
+
+        // Costs should be close (within fee tolerance)
+        assertLe(uint256(tradeCost), collateralToSpend, "trade cost <= input");
+        // Allow some rounding tolerance
+        assertGe(uint256(tradeCost), collateralToSpend * 95 / 100, "costs reasonably close");
+    }
+
+    function test_buyExactIn_slippageProtection() public {
+        uint256 funding = 1e18;
+        (ILMSRMarketMaker lmsr,) = _createLMSR(funding, 0);
+
+        uint256 collateralToSpend = 1e17;
+        uint8 outcomeIndex = 0;
+
+        uint256 expectedTokens = lmsr.calcBuyAmountExactIn(collateralToSpend, outcomeIndex);
+
+        depositWeth(trader, collateralToSpend);
+        approveWeth(trader, address(lmsr), collateralToSpend);
+
+        // Request more tokens than possible - should revert
+        vm.prank(trader);
+        vm.expectRevert();
+        lmsr.buyExactIn(collateralToSpend, outcomeIndex, expectedTokens + 1e18);
+    }
+
+    function test_buyExactIn_withFees() public {
+        uint256 funding = 1e18;
+        uint64 feeFactor = 5e16; // 5%
+        (ILMSRMarketMaker lmsr,) = _createLMSR(funding, feeFactor);
+
+        uint256 collateralToSpend = 1e17;
+        uint8 outcomeIndex = 0;
+
+        // With fees, should get fewer tokens
+        uint256 tokensWithFee = lmsr.calcBuyAmountExactIn(collateralToSpend, outcomeIndex);
+
+        // Create another LMSR without fees for comparison
+        (ILMSRMarketMaker lmsrNoFee,) = _createLMSR(funding, 0);
+        uint256 tokensNoFee = lmsrNoFee.calcBuyAmountExactIn(collateralToSpend, outcomeIndex);
+
+        assertLt(tokensWithFee, tokensNoFee, "fee reduces tokens received");
+
+        // Execute trade with fee
+        depositWeth(trader, collateralToSpend);
+        approveWeth(trader, address(lmsr), collateralToSpend);
+
+        vm.prank(trader);
+        uint256 received = lmsr.buyExactIn(collateralToSpend, outcomeIndex, 0);
+        assertEq(received, tokensWithFee, "received matches calc");
+    }
+
+    // ============ Sell Exact-Out Tests ============
+
+    function test_sellExactOut_basic() public {
+        uint256 funding = 1e18;
+        (ILMSRMarketMaker lmsr,) = _createLMSR(funding, 0);
+
+        // First buy some tokens
+        uint256 tokensToBuy = 1e17;
+        uint8 outcomeIndex = 0;
+
+        int256[] memory buyAmounts = new int256[](numOutcomes);
+        buyAmounts[outcomeIndex] = int256(tokensToBuy);
+        int256 buyCost = lmsr.calcNetCost(buyAmounts);
+
+        depositWeth(trader, uint256(buyCost));
+        approveWeth(trader, address(lmsr), uint256(buyCost));
+
+        vm.prank(trader);
+        lmsr.trade(buyAmounts, buyCost);
+
+        // Now test sellExactOut
+        uint256 desiredCollateral = 1e16;
+        uint256 tokensToSell = lmsr.calcSellAmountExactOut(desiredCollateral, outcomeIndex);
+        assertGt(tokensToSell, 0, "should need tokens to sell");
+
+        // Approve tokens
+        vm.prank(trader);
+        conditionalTokens.setApprovalForAll(address(lmsr), true);
+
+        uint256 wethBefore = weth.balanceOf(trader);
+
+        // Execute sell
+        vm.prank(trader);
+        uint256 tokensSold = lmsr.sellExactOut(desiredCollateral, outcomeIndex, tokensToSell);
+
+        assertEq(tokensSold, tokensToSell, "tokens sold mismatch");
+        assertGe(weth.balanceOf(trader), wethBefore + desiredCollateral, "received collateral");
+    }
+
+    function test_sellExactOut_equivalence() public {
+        uint256 funding = 1e18;
+        (ILMSRMarketMaker lmsr, bytes32 cid) = _createLMSR(funding, 0);
+
+        // First get some tokens via split
+        uint256 splitAmount = 1e18;
+        depositWeth(trader, splitAmount);
+        approveWeth(trader, address(conditionalTokens), splitAmount);
+
+        uint256[] memory partition = new uint256[](numOutcomes);
+        for (uint256 i = 0; i < numOutcomes; i++) {
+            partition[i] = 1 << i;
+        }
+
+        vm.prank(trader);
+        conditionalTokens.splitPosition(address(weth), bytes32(0), cid, partition, splitAmount);
+
+        uint8 outcomeIndex = 0;
+        uint256 desiredCollateral = 5e16;
+
+        // Calculate tokens via exactOut
+        uint256 tokensExactOut = lmsr.calcSellAmountExactOut(desiredCollateral, outcomeIndex);
+
+        // Calculate profit via trade for same tokens
+        int256[] memory amounts = new int256[](numOutcomes);
+        amounts[outcomeIndex] = -int256(tokensExactOut);
+        int256 tradeProfit = -lmsr.calcNetCost(amounts); // negative cost = profit
+
+        // Profit should be close to desired collateral
+        assertGe(uint256(tradeProfit), desiredCollateral * 95 / 100, "profit >= 95% desired");
+        assertLe(uint256(tradeProfit), desiredCollateral * 105 / 100, "profit <= 105% desired");
+    }
+
+    function test_sellExactOut_slippageProtection() public {
+        uint256 funding = 1e18;
+        (ILMSRMarketMaker lmsr, bytes32 cid) = _createLMSR(funding, 0);
+
+        // Get tokens
+        uint256 splitAmount = 1e18;
+        depositWeth(trader, splitAmount);
+        approveWeth(trader, address(conditionalTokens), splitAmount);
+
+        uint256[] memory partition = new uint256[](numOutcomes);
+        for (uint256 i = 0; i < numOutcomes; i++) {
+            partition[i] = 1 << i;
+        }
+
+        vm.prank(trader);
+        conditionalTokens.splitPosition(address(weth), bytes32(0), cid, partition, splitAmount);
+
+        vm.prank(trader);
+        conditionalTokens.setApprovalForAll(address(lmsr), true);
+
+        uint8 outcomeIndex = 0;
+        uint256 desiredCollateral = 5e16;
+        uint256 tokensNeeded = lmsr.calcSellAmountExactOut(desiredCollateral, outcomeIndex);
+
+        // Set max too low - should revert
+        vm.prank(trader);
+        vm.expectRevert();
+        lmsr.sellExactOut(desiredCollateral, outcomeIndex, tokensNeeded - 1);
+    }
+
+    function test_sellExactOut_withFees() public {
+        uint256 funding = 1e18;
+        uint64 feeFactor = 5e16; // 5%
+        (ILMSRMarketMaker lmsr, bytes32 cid) = _createLMSR(funding, feeFactor);
+
+        // Get tokens
+        uint256 splitAmount = 1e18;
+        depositWeth(trader, splitAmount);
+        approveWeth(trader, address(conditionalTokens), splitAmount);
+
+        uint256[] memory partition = new uint256[](numOutcomes);
+        for (uint256 i = 0; i < numOutcomes; i++) {
+            partition[i] = 1 << i;
+        }
+
+        vm.prank(trader);
+        conditionalTokens.splitPosition(address(weth), bytes32(0), cid, partition, splitAmount);
+
+        uint8 outcomeIndex = 0;
+        uint256 desiredCollateral = 5e16;
+
+        // With fees, need more tokens to get same output
+        uint256 tokensWithFee = lmsr.calcSellAmountExactOut(desiredCollateral, outcomeIndex);
+
+        // Create another without fees
+        (ILMSRMarketMaker lmsrNoFee,) = _createLMSR(funding, 0);
+        uint256 tokensNoFee = lmsrNoFee.calcSellAmountExactOut(desiredCollateral, outcomeIndex);
+
+        assertGt(tokensWithFee, tokensNoFee, "fee increases tokens needed");
+    }
+
+    // ============ Edge Cases ============
+
+    function test_exactIn_smallAmount() public {
+        uint256 funding = 1e18;
+        (ILMSRMarketMaker lmsr,) = _createLMSR(funding, 0);
+
+        // Very small trade
+        uint256 collateral = 1; // 1 wei
+        uint8 outcomeIndex = 0;
+
+        uint256 tokens = lmsr.calcBuyAmountExactIn(collateral, outcomeIndex);
+        // Should be 0 or small, not revert
+        assertGe(tokens, 0, "no underflow");
+    }
+
+    function test_exactIn_largeAmount() public {
+        uint256 funding = 1e18;
+        (ILMSRMarketMaker lmsr,) = _createLMSR(funding, 0);
+
+        // Large trade relative to funding
+        uint256 collateral = funding * 10;
+        uint8 outcomeIndex = 0;
+
+        uint256 tokens = lmsr.calcBuyAmountExactIn(collateral, outcomeIndex);
+        assertGt(tokens, 0, "should get tokens");
+
+        // Tokens should be reasonable (less than collateral in most cases at 50% price)
+        assertLt(tokens, collateral * 100, "bounded output");
+    }
+
+    function test_exactIn_zeroReverts() public {
+        uint256 funding = 1e18;
+        (ILMSRMarketMaker lmsr,) = _createLMSR(funding, 0);
+
+        vm.expectRevert();
+        lmsr.calcBuyAmountExactIn(0, 0);
+    }
+
+    function test_exactOut_zeroReverts() public {
+        uint256 funding = 1e18;
+        (ILMSRMarketMaker lmsr,) = _createLMSR(funding, 0);
+
+        vm.expectRevert();
+        lmsr.calcSellAmountExactOut(0, 0);
+    }
+}

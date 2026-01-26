@@ -10,4 +10,10 @@ interface ILMSRMarketMaker {
     function atomicOutcomeSlotCount() external view returns (uint256);
     function close() external;
     function stage() external view returns (uint8);
+
+    // Exact-in/out trading
+    function calcBuyAmountExactIn(uint256 collateralAmount, uint8 outcomeIndex) external view returns (uint256);
+    function buyExactIn(uint256 collateralAmount, uint8 outcomeIndex, uint256 minOutcomeTokens) external returns (uint256);
+    function calcSellAmountExactOut(uint256 collateralAmount, uint8 outcomeIndex) external view returns (uint256);
+    function sellExactOut(uint256 collateralAmount, uint8 outcomeIndex, uint256 maxOutcomeTokens) external returns (uint256);
 }
